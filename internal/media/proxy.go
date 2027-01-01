@@ -176,8 +176,9 @@ type proxyRoute struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 
-	segmentAudio   func(data []byte, kind string)
-	segmentAudioAt atomic.Int64 // UnixNano of the last segment handed to segmentAudio
+	segmentAudio     func(data []byte, kind string)
+	segmentAudioAt   atomic.Int64 // UnixNano of the last segment handed to segmentAudio
+	subtitleTimeline atomic.Pointer[liveHLSTimeline]
 
 	// Optional one-shot cached playlist from preflight probe so the first
 	// Media Foundation request does not fetch the .m3u8 a second time.
@@ -2817,7 +2818,7 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		stop := context.AfterFunc(route.ctx, cancel)
 		defer stop()
-		route.sabr.serve(reqCtx, w, r, leaf)
+		route.sabr.serveObserved(reqCtx, w, r, leaf, route.observeNativeSubtitleTimeline)
 		return
 	}
 	if route.mkvPlan != nil {
@@ -2893,6 +2894,7 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			route.cachedBody = nil
 			route.mu.Unlock()
 			if len(body) > 0 && time.Since(at) < 5*time.Second {
+				route.observeNativeSubtitleTimeline(r, string(body))
 				if route.responseTransform != nil && route.responseTransform.Manifest != nil {
 					serveBytesWithRange(w, r, ct, body)
 					return
@@ -3216,6 +3218,7 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			rewritten = route.rewritePlaylist(reqCtx, playlistText, resp.Request.URL, playlistAddr, token)
 		}
+		route.observeNativeSubtitleTimeline(r, rewritten)
 		if transform != nil {
 			serveBytesWithRange(w, r, "application/vnd.apple.mpegurl", []byte(rewritten))
 			return
