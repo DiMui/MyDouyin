@@ -65,7 +65,6 @@ type translationJob struct {
 	cues      []Cue
 	preceding []string
 	detected  string
-	queuedAt  time.Time
 }
 
 type subtitleSession struct {
@@ -143,9 +142,6 @@ func (s *subtitleSession) Snapshot(at time.Duration) (Status, Cue, bool) {
 		// can display a later line and then replay an earlier one. Following the
 		// player also freezes subtitles naturally during pause or buffering.
 		at = s.liveClock.position(at)
-		if st.Kind == StatusRunning {
-			st.Detail = strings.TrimSpace(st.Detail + "\n直播字幕未校准，可能超前或滞后")
-		}
 	}
 	// Keep the chosen clock and cue lookup atomic with batch publication. A
 	// late batch must not become visible using the previous batch's clock.
@@ -205,8 +201,9 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 	}
 	defer audio.Close()
 	if clock, ok := audio.(interface{ PlaybackTimeline() bool }); ok {
+		playbackTimed := clock.PlaybackTimeline()
 		s.mu.Lock()
-		s.playbackTimed = clock.PlaybackTimeline()
+		s.playbackTimed = playbackTimed
 		s.mu.Unlock()
 	}
 	if src.Live {
@@ -239,7 +236,12 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 	liveAt = s.at
 	s.mu.Unlock()
 	for s.ctx.Err() == nil {
+		clockChanged := s.refreshPlaybackTimeline(audio)
 		s.mu.Lock()
+		if clockChanged {
+			coverage = nil
+			liveAt = s.at
+		}
 		at := s.at
 		if src.Live && s.playbackTimed && s.liveSeek {
 			liveAt, s.liveSeek = at, false
@@ -270,6 +272,10 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 		length := min(end-start, vodChunk)
 		res := s.readAndTranscribeChunk(ctx, audio, client, cfg, src.Live, start, length, everSucceeded)
 		s.mu.Lock()
+		if res.clockChanged {
+			coverage = nil
+			liveAt = s.at
+		}
 		obsolete := ctx.Err() != nil
 		s.stopWork = nil
 		cancel()
@@ -341,7 +347,7 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 		}
 		if jobs != nil && added > 0 {
 			select {
-			case jobs <- translationJob{cues: cues, preceding: preceding, detected: detected, queuedAt: time.Now()}:
+			case jobs <- translationJob{cues, preceding, detected}:
 			case <-s.ctx.Done():
 				return
 			}
@@ -350,15 +356,18 @@ func (s *subtitleSession) run(cfg Config, src StreamSource, open func(context.Co
 }
 
 type chunkResult struct {
-	chunk     media.SubtitlePCM
-	reply     transcription
-	err       error
-	permanent bool
-	audioOK   bool
-	eof       bool
+	chunk        media.SubtitlePCM
+	reply        transcription
+	err          error
+	permanent    bool
+	audioOK      bool
+	eof          bool
+	clockChanged bool
 }
 
-func (s *subtitleSession) readAndTranscribeChunk(ctx context.Context, audio subtitleAudio, client *http.Client, cfg Config, live bool, start, length time.Duration, everSucceeded bool) chunkResult {
+func (s *subtitleSession) readAndTranscribeChunk(ctx context.Context, audio subtitleAudio, client *http.Client, cfg Config, live bool, start, length time.Duration, everSucceeded bool) (result chunkResult) {
+	clockChanged := s.refreshPlaybackTimeline(audio)
+	defer func() { result.clockChanged = clockChanged }()
 	started := time.Now()
 	var timing diagnosticTiming
 	if s.diagnostics != nil || live && cfg.LocalASR {
@@ -373,6 +382,12 @@ func (s *subtitleSession) readAndTranscribeChunk(ctx context.Context, audio subt
 	for attempt := 0; ; attempt++ {
 		readCtx, stopRead := context.WithTimeout(ctx, 35*time.Second)
 		chunk, readErr = audio.Read(readCtx, start, length)
+		// A shared HLS read can recover using the legacy reader in this same
+		// call. Its returned PCM must not enter ASR or publication as shared.
+		clockChanged = s.refreshPlaybackTimeline(audio) || clockChanged
+		s.mu.Lock()
+		timing.PlaybackTimeline = s.playbackTimed
+		s.mu.Unlock()
 		timedOut := errors.Is(readErr, context.DeadlineExceeded) && ctx.Err() == nil
 		stopRead()
 		if timedOut {
@@ -476,6 +491,33 @@ func playbackClockDiagnostics(audio subtitleAudio) media.SubtitlePlaybackTimelin
 	return media.SubtitlePlaybackTimelineDiagnostics{Mode: "legacy", Reason: "no_playback_timeline"}
 }
 
+// The read owner probes the provider outside the session lock. A reader can
+// downgrade once; neither Snapshot nor a later native playlist may re-enable
+// a clock whose correspondence has already been lost for this audio reader.
+func (s *subtitleSession) refreshPlaybackTimeline(audio subtitleAudio) bool {
+	provider, ok := audio.(interface{ PlaybackTimeline() bool })
+	if !s.live || !ok || provider.PlaybackTimeline() {
+		return false
+	}
+	s.mu.Lock()
+	changed := s.playbackTimed
+	if changed {
+		s.playbackTimed = false
+		s.liveSeek = false
+		s.liveClock = liveCueClock{}
+		s.store.Reset()
+		s.chunkWarn = ""
+		s.syncDetailLocked()
+	}
+	s.mu.Unlock()
+	if changed {
+		clock := playbackClockDiagnostics(audio)
+		log.Printf("aisub: live clock mode=%s reason=%s segments=%d", clock.Mode, clock.Reason, clock.SegmentCount)
+		s.notify()
+	}
+	return changed
+}
+
 func isPermanentASRError(err error, everSucceeded bool) bool {
 	if err == nil {
 		return false
@@ -510,74 +552,18 @@ func (s *subtitleSession) translate(t translator, jobs <-chan translationJob) {
 		if s.ctx.Err() != nil {
 			return
 		}
-		started := time.Now()
-		var queueWait time.Duration
-		if !job.queuedAt.IsZero() {
-			queueWait = started.Sub(job.queuedAt)
-		}
-		var firstReady time.Duration
-		var completed, beforeEnd, afterEnd int
-		publish := func(i int, value string) {
-			cue := job.cues[i]
-			s.mu.Lock()
-			if s.ctx.Err() != nil {
-				s.mu.Unlock()
-				return
-			}
-			completed++
-			if completed == 1 {
-				firstReady = time.Since(started)
-			}
-			if s.playbackTimed {
-				if cue.End > s.at {
-					beforeEnd++
-				} else {
-					afterEnd++
-				}
-			}
-			changed := s.store.SetTranslation(cue.Start, cue.Text, value)
-			s.mu.Unlock()
-			if changed {
-				s.notify()
-			}
-		}
-		var changed bool
-		var err error
-		if t.cfg.TranslateMode == TranslateLocal {
-			_, err = t.translateProgress(s.ctx, job.cues, job.preceding, job.detected, publish)
-		} else {
-			var values []string
-			values, err = t.translate(s.ctx, job.cues, job.preceding, job.detected)
-			if s.ctx.Err() != nil {
-				return
-			}
-			for i, value := range values {
-				cue := job.cues[i]
-				changed = s.store.SetTranslation(cue.Start, cue.Text, value) || changed
-			}
-		}
+		values, err := t.translate(s.ctx, job.cues, job.preceding, job.detected)
 		if s.ctx.Err() != nil {
 			return
 		}
-		if t.cfg.TranslateMode == TranslateLocal {
-			backend, gpuFallback := "not_used", false
-			if completed > 0 {
-				backend = "CPU command"
-				if t.cfg.workers != nil {
-					backend = t.cfg.workers.translation.device
-					gpuFallback = t.cfg.workers.translation.gpuFailed
-				}
-			}
-			result := "ok"
-			if err != nil {
-				result = "error"
-			}
-			log.Printf("aisub: local translation model=%s input_lines=%d completed_lines=%d queue_wait=%s first_ready=%s total=%s before_end=%d after_end=%d pending_jobs=%d backend=%q gpu_fallback=%t keep_loaded=%t result=%s",
-				t.cfg.LocalModel(true).ID, len(job.cues), completed, queueWait.Round(time.Millisecond), firstReady.Round(time.Millisecond), time.Since(started).Round(time.Millisecond), beforeEnd, afterEnd, len(jobs), backend, gpuFallback, t.cfg.KeepLoaded, result)
+		var changed bool
+		for i, value := range values {
+			cue := job.cues[i]
+			changed = s.store.SetTranslation(cue.Start, cue.Text, value) || changed
 		}
 		s.mu.Lock()
 		if s.status.Kind == StatusRunning {
-			s.transWarn = t.cfg.localTranslationWarning()
+			s.transWarn = ""
 			if err != nil {
 				s.transWarn = "字幕翻译暂不可用，请检查翻译服务设置"
 				if t.cfg.TranslateMode == TranslateLocal {

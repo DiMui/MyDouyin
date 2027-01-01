@@ -208,15 +208,16 @@ func TestPlaybackClockDiagnosticsPreservesUnavailableReason(t *testing.T) {
 	}
 }
 
-func TestUncalibratedLiveWarningDoesNotClaimDelayDirection(t *testing.T) {
-	s := &subtitleSession{live: true, store: NewCueStore(), status: Status{Kind: StatusRunning}}
-	status, _, _ := s.Snapshot(0)
-	if !strings.Contains(status.Detail, "未校准") || !strings.Contains(status.Detail, "超前或滞后") || strings.Contains(status.Detail, "延迟转写") {
-		t.Fatalf("unproven source timing was described as a known delay: %q", status.Detail)
-	}
-	s.playbackTimed = true
-	status, _, _ = s.Snapshot(0)
-	if strings.Contains(status.Detail, "未校准") {
-		t.Fatalf("shared playback time was incorrectly called uncalibrated: %q", status.Detail)
+func TestLegacyLiveSnapshotDoesNotAddPersistentCalibrationWarning(t *testing.T) {
+	for _, kind := range []StatusKind{StatusPreparing, StatusRunning, StatusError} {
+		for _, detail := range []string{"", "读取音频失败", "字幕翻译暂不可用，请检查翻译服务设置"} {
+			s := &subtitleSession{live: true, store: NewCueStore(), status: Status{Kind: kind, Detail: detail}}
+			for range 3 {
+				status, cue, ok := s.Snapshot(0)
+				if status.Detail != detail || ok || cue.Text != "" {
+					t.Fatalf("legacy idle snapshot added a banner or hid the actual status: kind=%v detail=%q status=%+v cue=%+v visible=%v", kind, detail, status, cue, ok)
+				}
+			}
+		}
 	}
 }

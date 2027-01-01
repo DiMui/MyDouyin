@@ -109,9 +109,10 @@ func OpenSubtitleAudio(ctx context.Context, active any, source string, opts Stre
 }
 
 // PlaybackTimeline reports that live cue times use the native player's media
-// origin. The reader waits for that origin rather than inventing an offset.
+// origin. It can become false when a changed stream falls back to the existing
+// uncalibrated live reader; sessions must probe it after each audio Read too.
 func (a *SubtitleAudio) PlaybackTimeline() bool {
-	return a != nil && a.hls != nil && a.hls.live && a.hls.playbackTimeline != nil
+	return a != nil && a.hls != nil && a.hls.playbackTimed()
 }
 
 // PlaybackTimelineDiagnostics exposes sanitized clock state without enabling
@@ -120,8 +121,8 @@ func (a *SubtitleAudio) PlaybackTimelineDiagnostics() SubtitlePlaybackTimelineDi
 	if a == nil {
 		return SubtitlePlaybackTimelineDiagnostics{Mode: "legacy", Reason: "no_audio"}
 	}
-	if a.PlaybackTimeline() {
-		return a.hls.playbackTimeline.diagnostics()
+	if a.hls != nil && a.hls.live && a.hls.playbackTimeline != nil {
+		return a.hls.playbackDiagnostics()
 	}
 	if a.clockDiagnostic.Mode != "" {
 		d := a.clockDiagnostic

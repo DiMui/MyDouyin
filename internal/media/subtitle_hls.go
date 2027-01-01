@@ -17,6 +17,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +38,7 @@ type subtitleHLS struct {
 	cache            map[string][]byte
 	timeline         map[int64]time.Duration
 	playbackTimeline *liveHLSTimeline
+	clockFallback    atomic.Pointer[SubtitlePlaybackTimelineDiagnostics]
 	readHistory      liveHLSReadHistory
 	last             subtitleSegment
 	decoded          SubtitlePCM
@@ -57,17 +59,66 @@ type subtitleSegment struct {
 // Ordinary TS and legacy transformed live inputs retain their EXTINF behavior.
 // The adapter identity is immutable after preparation; no URL suffix is proof.
 func (h *subtitleHLS) sharedSABRTS() bool {
-	return h.live && h.playbackTimeline != nil && h.playbackTimeline.sabr != nil
+	return h.playbackTimed() && h.playbackTimeline.sabr != nil
+}
+
+// The native clock is immutable evidence, not a clock we can rebase when a
+// stream changes. A reader that loses that evidence can still use the existing
+// uncalibrated live reader, but must tell its session that cue times changed
+// contract. Only the read owner changes the fallback; session probes are atomic.
+func (h *subtitleHLS) playbackTimed() bool {
+	return h.live && h.playbackTimeline != nil && h.clockFallback.Load() == nil
+}
+
+func (h *subtitleHLS) playbackDiagnostics() SubtitlePlaybackTimelineDiagnostics {
+	if d := h.clockFallback.Load(); d != nil {
+		return *d
+	}
+	return h.playbackTimeline.diagnostics()
+}
+
+func (h *subtitleHLS) fallbackPlaybackClock(err error) bool {
+	if !h.playbackTimed() || h.playbackTimeline.sabr != nil ||
+		!(errors.Is(err, errLiveHLSTimeline) || errors.Is(err, errLiveHLSChanged) || errors.Is(err, errLiveHLSFormat) || errors.Is(err, errLiveHLSHistory)) {
+		return false
+	}
+	d := h.playbackTimeline.diagnostics()
+	d.Mode, d.FirstSeq = "legacy", nil
+	if d.Reason == "" {
+		d.Reason = "timeline_unproven"
+	}
+	// Cached initialization bytes or an overlapping sequence from the old epoch
+	// cannot establish the new stream's identity, even if its path is unchanged.
+	clear(h.cache)
+	clear(h.timeline)
+	h.last, h.decoded, h.readHistory = subtitleSegment{}, SubtitlePCM{}, liveHLSReadHistory{}
+	h.vod = nil
+	h.clockFallback.Store(&d)
+	return true
 }
 
 func (h *subtitleHLS) playbackPCMError() error {
-	if h.playbackTimeline != nil {
+	if h.playbackTimed() {
 		return h.playbackTimeline.snapshot().Err
 	}
 	return nil
 }
 
-func (h *subtitleHLS) read(ctx context.Context, at, length time.Duration) (out SubtitlePCM, err error) {
+func (h *subtitleHLS) read(ctx context.Context, at, length time.Duration) (SubtitlePCM, error) {
+	out, err := h.readOnce(ctx, at, length)
+	if h.fallbackPlaybackClock(err) {
+		// One bounded reread drops all PCM assembled under the lost shared
+		// mapping. Fetch/parse/decode/network failures still leave through the
+		// normal error path; they never become an unbounded retry loop.
+		if err := ctx.Err(); err != nil {
+			return SubtitlePCM{}, err
+		}
+		return h.readOnce(ctx, at, length)
+	}
+	return out, err
+}
+
+func (h *subtitleHLS) readOnce(ctx context.Context, at, length time.Duration) (out SubtitlePCM, err error) {
 	// Native playlist refreshes can reject any shared clock during a fetch,
 	// decode, cached read or cancellation. No return path may publish PCM from
 	// that rejected epoch, including samples collected earlier in this call.
@@ -75,7 +126,7 @@ func (h *subtitleHLS) read(ctx context.Context, at, length time.Duration) (out S
 		if clockErr := h.playbackPCMError(); clockErr != nil {
 			h.last, h.decoded = subtitleSegment{}, SubtitlePCM{}
 			out, err = SubtitlePCM{}, clockErr
-		} else if h.playbackTimeline != nil && (errors.Is(err, errLiveHLSTimeline) || errors.Is(err, errLiveHLSChanged) || errors.Is(err, errLiveHLSFormat) || errors.Is(err, errLiveHLSHistory)) {
+		} else if h.playbackTimed() && (errors.Is(err, errLiveHLSTimeline) || errors.Is(err, errLiveHLSChanged) || errors.Is(err, errLiveHLSFormat) || errors.Is(err, errLiveHLSHistory)) {
 			out = SubtitlePCM{}
 		}
 	}()
@@ -92,7 +143,7 @@ func (h *subtitleHLS) read(ctx context.Context, at, length time.Duration) (out S
 			// Legacy live sources may be transformed (for example FLV to
 			// short MAP fragments) without a proven native playback clock.
 			// Keep their existing EXTINF read contract at an unpublished edge.
-			if seg.init.url != "" && (!h.live || h.playbackTimeline != nil) || h.sharedSABRTS() {
+			if seg.init.url != "" && (!h.live || h.playbackTimed()) || h.sharedSABRTS() {
 				if seg.start+seg.dur+subtitleFMP4MaxSpill <= out.End || len(out.Samples) == cap(out.Samples) {
 					continue
 				}
@@ -114,7 +165,7 @@ func (h *subtitleHLS) read(ctx context.Context, at, length time.Duration) (out S
 				// past that cut, and this fragment may start before it. appendAt
 				// only inserts silence for an actual gap between audio intervals.
 				if h.decoded.End > out.End {
-					if h.decoded.Start > out.End && h.playbackTimeline != nil {
+					if h.decoded.Start > out.End && h.playbackTimed() {
 						if err := h.playbackTimeline.checkReadHistory(out.End, h.readHistory, subtitleFMP4MaxSpill); err != nil {
 							return SubtitlePCM{}, err
 						}
@@ -203,7 +254,7 @@ func (h *subtitleHLS) playlist(ctx context.Context, at time.Duration) ([]subtitl
 		h.media = rawURL
 		complete := strings.Contains(text, "#EXT-X-ENDLIST")
 		if h.live && len(segments) > 0 {
-			if h.playbackTimeline != nil {
+			if h.playbackTimed() {
 				ready, err := h.playbackTimeline.align(segments, text)
 				if err != nil {
 					return nil, false, err
@@ -241,6 +292,9 @@ func (h *subtitleHLS) alignLive(segments []subtitleSegment, at time.Duration) {
 	// the overlapping sequence number so sliding playlists never reset time.
 	first := max(0, len(segments)-3)
 	offset := at - segments[first].start
+	if h.timeline == nil {
+		h.timeline = make(map[int64]time.Duration)
+	}
 	for _, seg := range segments {
 		if previous, ok := h.timeline[seg.seq]; ok {
 			offset = previous - seg.start

@@ -60,7 +60,9 @@ func TestSubtitlePlaybackTimelineExpiredHistoryDoesNotPadSilence(t *testing.T) {
 			h := &subtitleHLS{root: source, live: true, playbackTimeline: clock, last: oldest, decoded: subtitleSafetyPCM(oldest.start, oldest.dur)}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			got, err := h.read(ctx, 0, 500*time.Millisecond)
+			// The shared assembler must reject unproven history before the
+			// outer reader deliberately switches to the uncalibrated contract.
+			got, err := h.readOnce(ctx, 0, 500*time.Millisecond)
 			if !errors.Is(err, errLiveHLSHistory) || len(got.Samples) != 0 || mediaGets.Load() != 0 {
 				t.Fatalf("expired read fabricated silence or fetched newer media: samples=%d gets=%d err=%v", len(got.Samples), mediaGets.Load(), err)
 			}
@@ -69,7 +71,7 @@ func TestSubtitlePlaybackTimelineExpiredHistoryDoesNotPadSilence(t *testing.T) {
 			}
 			// A user seek into retained history is still on the same clock. Its
 			// proven cached PCM must not be confused with missing old metadata.
-			got, err = h.read(ctx, oldest.start, 500*time.Millisecond)
+			got, err = h.readOnce(ctx, oldest.start, 500*time.Millisecond)
 			if err != nil || len(got.Samples) != 8000 || got.Samples[0] != 7000 || clock.diagnostics().Mode != "shared_ready" || clock.snapshot().FirstSeq != 1 {
 				t.Fatalf("valid seek could not recover the stable anchor: [%s,%s) samples=%d err=%v state=%+v", got.Start, got.End, len(got.Samples), err, clock.snapshot())
 			}
@@ -105,7 +107,7 @@ func TestSubtitlePlaybackTimelineHistoryPermitsActualFMP4AudioSpan(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &subtitleHLS{root: source, live: true, playbackTimeline: clock, last: oldest, decoded: subtitleSafetyPCM(oldest.start+tc.offset, oldest.dur)}
-			got, err := h.read(t.Context(), tc.at, 200*time.Millisecond)
+			got, err := h.readOnce(t.Context(), tc.at, 200*time.Millisecond)
 			if tc.wantErr {
 				if !errors.Is(err, errLiveHLSHistory) || len(got.Samples) != 0 {
 					t.Fatalf("unproven gap became silence: samples=%d err=%v", len(got.Samples), err)
@@ -199,7 +201,9 @@ func TestSubtitlePlaybackTimelineOrdinaryInflightResetDropsPCM(t *testing.T) {
 			h := &subtitleHLS{root: source, live: true, playbackTimeline: clock}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			got, err := h.read(ctx, 0, 500*time.Millisecond)
+			// The outer Read may recover by rereading with the legacy clock;
+			// this phase may never release the old shared PCM itself.
+			got, err := h.readOnce(ctx, 0, 500*time.Millisecond)
 			if !errors.Is(err, errLiveHLSChanged) || len(got.Samples) != 0 || len(h.decoded.Samples) != 0 || clock.snapshot().Err == nil {
 				t.Fatalf("rejected ordinary HLS published in-flight PCM: samples=%d cached=%d err=%v state=%+v", len(got.Samples), len(h.decoded.Samples), err, clock.snapshot())
 			}
@@ -227,7 +231,7 @@ func TestSubtitlePlaybackTimelineCachedReturnRejectsChangedEpoch(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				pcm, err := h.read(t.Context(), 0, 500*time.Millisecond)
+				pcm, err := h.readOnce(t.Context(), 0, 500*time.Millisecond)
 				done <- result{pcm, err}
 			}()
 			clock.err, clock.reason = errLiveHLSChanged, "manifest_discontinuity"

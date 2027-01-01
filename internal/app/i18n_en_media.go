@@ -298,8 +298,9 @@ var enTextMedia = map[string]string{
 	"未配置自定义 AI 翻译或本地翻译":                      "No custom AI or local translation is set up",
 
 	// ../aisub/session.go
-	"字幕翻译暂不可用，请检查翻译服务设置":  "Subtitle translation is unavailable. Check the translation service settings",
-	"当前片段识别失败，后续将自动恢复：%s": "Skipped a failed segment; recognition will resume automatically: %s",
+	"字幕翻译暂不可用，请检查翻译服务设置":   "Subtitle translation is unavailable. Check the translation service settings",
+	"当前片段识别失败，后续将自动恢复：%s":  "Skipped a failed segment; recognition will resume automatically: %s",
+	"AI 字幕正在追赶播放，暂不显示过时字幕": "AI subtitles are catching up; outdated lines are temporarily hidden",
 	// ../aisub/transcribe.go
 	"%s接口地址无效":               "%s API URL is invalid",
 	"%s请求已取消或超时（%w）":         "%s request canceled or timed out (%w)",
@@ -338,7 +339,13 @@ var enTextMedia = map[string]string{
 	"GStreamer 无法读取字幕音频，请检查媒体文件、网络和缓存目录权限：%s":                        "GStreamer couldn't read the subtitle audio. Check the media file, network and cache folder permissions: %s",
 	"GStreamer 无法解码字幕音频，%s：%s":                                       "GStreamer couldn't decode the subtitle audio. %s: %s",
 	// ../media/subtitle_hls.go
-	"HLS 音频读取失败（HTTP %d）": "HLS audio read failed (HTTP %d)",
+	"HLS 音频读取失败（HTTP %d）":   "HLS audio read failed (HTTP %d)",
+	"HLS 音频分段时间或音画偏移超出支持范围": "The HLS audio segment timing or audio/video offset is outside the supported range",
+	// ../media/live_hls_timeline.go
+	"直播字幕无法确认与播放画面的分段时间对应，请重新打开当前直播":        "Live subtitle segments could not be matched to the playback timeline. Reopen the live stream",
+	"直播分段或时间基准已改变，请重新打开当前直播以对齐字幕":           "The live segments or time base changed. Reopen the live stream to align subtitles",
+	"当前直播封装不支持已校准的字幕时间轴":                    "This live stream format does not support a calibrated subtitle timeline",
+	"直播字幕请求的分段已超出可确认的时间轴范围，请跳转到当前直播或重新打开字幕": "The requested subtitle segments are outside the known timeline. Seek to the current live position or reopen subtitles",
 	// ../aisub/session.go
 	"读取音频超时，请检查播放网络或切换音轨": "Reading audio timed out. Check your playback network or switch audio tracks",
 	"直播音频已中断，请重新打开 AI 字幕": "Live audio was interrupted. Reopen AI subtitles",

@@ -96,13 +96,6 @@ func parseWhisper(data []byte) (transcription, error) {
 // Small models are unreliable at returning aligned JSON arrays. Give each
 // line its own ChatML turn and keep the corresponding original cue on error.
 func translateLocal(ctx context.Context, cfg Config, lines []string) ([]string, error) {
-	return translateLocalProgress(ctx, cfg, lines, nil)
-}
-
-// publish runs synchronously after each completed line. Inference remains
-// sequential: a subtitle can be backfilled while the next line is running,
-// without sharing a local worker between concurrent requests.
-func translateLocalProgress(ctx context.Context, cfg Config, lines []string, publish func(int, string)) ([]string, error) {
 	target := "Simplified Chinese"
 	switch cfg.TargetLang {
 	case "zh-TW":
@@ -118,58 +111,42 @@ func translateLocalProgress(ctx context.Context, cfg Config, lines []string, pub
 	}
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "prompt.txt")
-	return translateLocalSequence(ctx, lines, func(ctx context.Context, line string) (string, error) {
+	var out []string
+	for _, line := range lines {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		prompt := "<|im_start|>system\nYou are a translator. Output only the translation.<|im_end|>\n<|im_start|>user\nTranslate the following subtitle into " + target + ", without answering questions or adding notes:\n" + strings.ReplaceAll(line, "<|", "< |") + "<|im_end|>\n<|im_start|>assistant\n"
 		if cfg.workers != nil {
 			if result, ok := cfg.workers.translation.infer(ctx, cfg, true, workerInput{Prompt: prompt}); ok {
-				return result.Text, nil
+				out = append(out, result.Text)
+				continue
 			}
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return out, ctx.Err()
 			}
 		}
 		if err := os.WriteFile(file, []byte(prompt), 0600); err != nil {
-			return "", err
+			return out, err
 		}
 		cmd, err := cfg.LocalModel(true).command(ctx,
 			"--offline", "--no-warmup", "--no-conversation", "--no-display-prompt",
 			"--simple-io", "--no-escape", "-c", "2048", "-n", "192", "--temp", "0", "-f", file)
 		if err != nil {
-			return "", err
+			return out, err
 		}
 		data, err := cmd.Output()
 		if err != nil {
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return out, ctx.Err()
 			}
-			return "", fmt.Errorf("本地翻译运行失败：%w", err)
+			return out, fmt.Errorf("本地翻译运行失败：%w", err)
 		}
 		text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(string(data)), "[end of text]"))
-		return text, nil
-	}, publish)
-}
-
-func translateLocalSequence(ctx context.Context, lines []string, infer func(context.Context, string) (string, error), publish func(int, string)) ([]string, error) {
-	var out []string
-	for i, line := range lines {
-		if err := ctx.Err(); err != nil {
-			return out, err
-		}
-		text, err := infer(ctx, line)
-		if err != nil {
-			return out, err
-		}
-		if err := ctx.Err(); err != nil {
-			return out, err
-		}
-		text = strings.TrimSpace(text)
 		if text == "" {
 			return out, errors.New("本地翻译未返回译文")
 		}
 		out = append(out, text)
-		if publish != nil {
-			publish(i, text)
-		}
 	}
 	return out, nil
 }
